@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uçak Radarı</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; background: #111; }
+  #map { height: 100%; width: 100%; background: #111; }
+  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.85) contrast(.9); }
+  .leaflet-container { font-family: system-ui, sans-serif; }
+
+  #top {
+    position: absolute; top: 10px; left: 10px; right: 10px; z-index: 1000;
+    display: flex; gap: 8px; align-items: center; pointer-events: none;
+  }
+  #top > * { pointer-events: auto; }
+  #q {
+    flex: 1; min-width: 0; padding: 10px 14px; border-radius: 22px; border: none;
+    font-size: 15px; background: rgba(20,24,32,.92); color: #fff; outline: none;
+    box-shadow: 0 2px 8px rgba(0,0,0,.4);
+  }
+  #q::placeholder { color: #9aa4b2; }
+  .btn {
+    width: 42px; height: 42px; border-radius: 50%; border: none; font-size: 18px;
+    background: rgba(20,24,32,.92); color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,.4);
+  }
+  #status {
+    position: absolute; top: 62px; left: 10px; z-index: 1000; max-width: calc(100% - 20px);
+    background: rgba(20,24,32,.85); color: #cfd6df; font-size: 12px;
+    padding: 4px 10px; border-radius: 12px;
+  }
+  #status.warn { color: #ffb74d; }
+
+  .plane .pl { width: 24px; height: 24px; display: flex; }
+  .plane svg { width: 24px; height: 24px; filter: drop-shadow(0 0 2px rgba(0,0,0,.9)); }
+  .plane.sel svg { transform: scale(1.4); filter: drop-shadow(0 0 6px #fff); }
+
+  #panel {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 1100;
+    background: rgba(20,24,32,.97); color: #fff; padding: 14px 16px 20px;
+    border-radius: 16px 16px 0 0; display: none; box-shadow: 0 -4px 16px rgba(0,0,0,.5);
+    max-height: 62vh; overflow-y: auto;
+  }
+  #panel .head { display: flex; justify-content: space-between; align-items: flex-start; }
+  #panel h2 { margin: 0; font-size: 22px; }
+  #panel .sub { color: #9aa4b2; font-size: 13px; margin-top: 2px; }
+  #panel .x { background: none; border: none; color: #9aa4b2; font-size: 24px; padding: 0 4px; }
+  .route {
+    display: flex; align-items: center; justify-content: space-between; margin-top: 12px;
+    background: rgba(255,255,255,.07); border-radius: 12px; padding: 10px 16px;
+  }
+  .route .ap { text-align: center; min-width: 0; }
+  .route .ap b { font-size: 24px; display: block; }
+  .route .ap small { color: #9aa4b2; font-size: 12px; }
+  .route .arr { font-size: 22px; color: #FFD600; }
+  .route .yok { color: #9aa4b2; font-size: 13px; width: 100%; text-align: center; }
+  #panel .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 14px; margin-top: 14px; }
+  #panel .cell small { display: block; color: #9aa4b2; font-size: 11px; }
+  #panel .cell b { font-size: 15px; word-break: break-word; }
+</style>
+</head>
+<body>
+<div id="top">
+  <input id="q" type="search" placeholder="Çağrı kodu / tescil ara (örn. THY123)">
+  <button class="btn" id="loc" title="Konumum">📍</button>
+</div>
+<div id="status">Yükleniyor...</div>
+<div id="map"></div>
+
+<div id="panel">
+  <div class="head">
+    <div>
+      <h2 id="pCall">-</h2>
+      <div class="sub" id="pSub">-</div>
+    </div>
+    <button class="x" id="pClose">✕</button>
+  </div>
+  <div class="route" id="pRoute"></div>
+  <div class="grid" id="pGrid"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const YENILEME_MS = 5000;
+const ZAMAN_ASIMI_MS = 7000;
+// Kendi Cloudflare Worker adresin (CORS aktarıcısı)
+const PROXY = 'https://ucakradar.roketabduls.workers.dev/';
+
+// ---------- Harita ----------
+const map = L.map('map', { worldCopyJump: true, zoomControl: false }).setView([39, 35], 6);
+L.control.zoom({ position: 'bottomright' }).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 18,
+  attribution: '&copy; OpenStreetMap | Uçuş verisi: adsb.lol / adsb.fi / adsb.one / OpenSky | Rota: adsbdb'
+}).addTo(map);
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sayi = (n) => Math.round(n).toLocaleString('tr-TR');
+
+// ---------- Ağ ----------
+async function tekIstek(url, signal) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ZAMAN_ASIMI_MS);
+  const iptal = () => ctrl.abort();
+  signal && signal.addEventListener('abort', iptal);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return await res.json();
+  } finally {
+    clearTimeout(t);
+    signal && signal.removeEventListener('abort', iptal);
+  }
+}
+
+// Aktarıcı ve doğrudan yolu aynı anda dener, hangisi önce cevap verirse onu kullanır
+async function getir(url, signal) {
+  const yollar = [];
+  if (PROXY) yollar.push(`${PROXY}?url=${encodeURIComponent(url)}`);
+  yollar.push(url);
+  const grup = new AbortController();
+  const dis = () => grup.abort();
+  signal && signal.addEventListener('abort', dis);
+  try {
+    return await Promise.any(yollar.map(y => tekIstek(y, grup.signal)));
+  } finally {
+    grup.abort();
+    signal && signal.removeEventListener('abort', dis);
+  }
+}
+
+async function getirOps(url) {
+  try { return await getir(url); } catch { return null; }
+}
+
+// ---------- Veri kaynakları ----------
+const kaynaklar = [
+  { ad: 'adsb.lol', url: (la, lo, r) => `https://api.adsb.lol/v2/point/${la}/${lo}/${r}` },
+  { ad: 'adsb.fi', url: (la, lo, r) => `https://opendata.adsb.fi/api/v2/lat/${la}/lon/${lo}/dist/${r}` },
+  { ad: 'adsb.one', url: (la, lo, r) => `https://api.adsb.one/v2/point/${la}/${lo}/${r}` },
+  { ad: 'OpenSky', opensky: true }
+];
+let tercih = 0;   // en son çalışan kaynak, bir sonraki turda ilk o denenir
+
+function openskyDonustur(j) {
+  return (j.states || []).map(s => ({
+    hex: s[0], flight: s[1] || '', lon: s[5], lat: s[6],
+    alt_baro: s[8] ? 'ground' : (s[7] != null ? s[7] * 3.28084 : null),
+    gs: s[9] != null ? s[9] * 1.94384 : null,
+    track: s[10],
+    baro_rate: s[11] != null ? s[11] * 196.85 : null,
+    squawk: s[14]
+  }));
+}
+
+async function pozisyonCek(signal) {
+  const merkez = map.wrapLatLng(map.getCenter());
+  const kose = map.getBounds().getNorthEast();
+  const istenen = Math.ceil(map.getCenter().distanceTo(kose) / 1852);
+  const r = Math.max(10, Math.min(250, istenen));
+  const la = merkez.lat.toFixed(3), lo = merkez.lng.toFixed(3);
+  const hatalar = [];
+
+  for (let n = 0; n < kaynaklar.length; n++) {
+    const i = (tercih + n) % kaynaklar.length;
+    const k = kaynaklar[i];
+    try {
+      let liste;
+      if (k.opensky) {
+        const b = map.getBounds();
+        const url = 'https://opensky-network.org/api/states/all'
+          + `?lamin=${Math.max(-90, b.getSouth()).toFixed(3)}&lamax=${Math.min(90, b.getNorth()).toFixed(3)}`
+          + `&lomin=${Math.max(-180, b.getWest()).toFixed(3)}&lomax=${Math.min(180, b.getEast()).toFixed(3)}`;
+        liste = openskyDonustur(await getir(url, signal));
+      } else {
+        const j = await getir(k.url(la, lo, r), signal);
+        liste = j.ac || j.aircraft;
+        if (!Array.isArray(liste)) throw new Error('geçersiz yanıt');
+      }
+      tercih = i;
+      return { liste, kaynak: k.ad, kismi: istenen > 250 };
+    } catch (e) {
+      if (signal.aborted) throw e;
+      hatalar.push(k.ad);
+    }
+  }
+  throw new Error(hatalar.join(', ') + ' ulaşılamadı');
+}
+
+// ---------- Uçaklar ----------
+const markers = new Map();   // hex -> marker
+const veri = new Map();      // hex -> son veri
+const izler = new Map();     // hex -> son konumlar
+let secili = null;
+let izCizgi = null;
+let secDetay = null;         // seçili uçağın adsbdb bilgileri
+let aktif = null;            // devam eden istek
+
+const SVG = `<svg viewBox="0 0 24 24" aria-hidden="true">
+  <path fill="#FFD600" stroke="#000" stroke-width=".8"
+    d="M12 2c.8 0 1.4.9 1.4 2v5.2l8.1 4.8v2.1l-8.1-2.3v4.6l2.1 1.6V22L12 20.9 8.5 22v-1.9l2.1-1.6v-4.6l-8.1 2.3v-2.1l8.1-4.8V4c0-1.1.6-2 1.4-2z"/></svg>`;
+
+function ikon(ac) {
+  return L.divIcon({
+    html: `<div class="pl" style="transform:rotate(${ac.track || 0}deg)">${SVG}</div>`,
+    className: 'plane', iconSize: [24, 24], iconAnchor: [12, 12]
+  });
+}
+
+function guncelle(liste) {
+  const simdi = Date.now();
+  const gelen = new Set();
+  for (const ac of liste) {
+    if (typeof ac.lat !== 'number' || typeof ac.lon !== 'number') continue;
+    if (ac.alt_baro === 'ground') continue;
+    const hex = ac.hex;
+    gelen.add(hex);
+    ac._t = simdi;
+    veri.set(hex, ac);
+
+    const iz = izler.get(hex) || [];
+    const son = iz[iz.length - 1];
+    if (!son || son[0] !== ac.lat || son[1] !== ac.lon) iz.push([ac.lat, ac.lon]);
+    if (iz.length > 80) iz.shift();
+    izler.set(hex, iz);
+
+    let mk = markers.get(hex);
+    if (mk) {
+      mk.setLatLng([ac.lat, ac.lon]);
+      const el = mk.getElement();
+      if (el && el.firstChild) el.firstChild.style.transform = `rotate(${ac.track || 0}deg)`;
+    } else {
+      mk = L.marker([ac.lat, ac.lon], { icon: ikon(ac), keyboard: false })
+        .addTo(map).on('click', () => sec(hex));
+      markers.set(hex, mk);
+      if (hex === secili && mk.getElement()) mk.getElement().classList.add('sel');
+    }
+  }
+  for (const [hex, mk] of markers) {
+    if (!gelen.has(hex)) {
+      map.removeLayer(mk);
+      markers.delete(hex); veri.delete(hex); izler.delete(hex);
+      if (hex === secili) kapat();
+    }
+  }
+  if (secili) panelCiz();
+}
+
+async function yenile(zorla = false) {
+  if (aktif && !zorla) return;
+  if (aktif) aktif.abort();
+  const ctrl = new AbortController();
+  aktif = ctrl;
+  const st = $('status');
+  if (!markers.size) { st.className = ''; st.textContent = 'Yükleniyor...'; }
+  try {
+    const { liste, kaynak, kismi } = await pozisyonCek(ctrl.signal);
+    if (ctrl.signal.aborted) return;
+    guncelle(liste);
+    st.className = kismi ? 'warn' : '';
+    st.textContent = `${markers.size} uçak • ${kaynak}` + (kismi ? ' (alanın bir kısmı, yakınlaştır)' : '');
+  } catch (e) {
+    if (ctrl.signal.aborted) return;
+    st.className = 'warn';
+    st.textContent = 'Bağlantı sorunu: ' + e.message + ' (yeniden deneniyor)';
+  } finally {
+    if (aktif === ctrl) aktif = null;
+  }
+}
+
+// Yenilemeler arasında uçakları hızlarına göre akıcı biçimde ilerlet
+setInterval(() => {
+  const simdi = Date.now();
+  for (const [hex, mk] of markers) {
+    const ac = veri.get(hex);
+    if (!ac || typeof ac.gs !== 'number' || typeof ac.track !== 'number') continue;
+    const dt = Math.min(30, (simdi - ac._t) / 1000);
+    const mil = ac.gs * dt / 3600;                    // deniz mili
+    const rad = ac.track * Math.PI / 180;
+    const lat = ac.lat + mil * Math.cos(rad) / 60;
+    const lon = ac.lon + mil * Math.sin(rad) / (60 * Math.cos(ac.lat * Math.PI / 180));
+    mk.setLatLng([lat, lon]);
+  }
+}, 1000);
+
+// Harita kaydırılınca hemen yeni bölgeyi yükle
+let bekle = null;
+map.on('moveend', () => {
+  clearTimeout(bekle);
+  bekle = setTimeout(() => yenile(true), 250);
+});
+setInterval(() => yenile(false), YENILEME_MS);
+
+// ---------- Uçak türü (tahmini) ----------
+const KARGO = new Set(['FDX','UPS','GTI','DHK','DHL','BOX','CLX','CKS','KFS','ABW','PAC','TAY','QAJ','MPH',
+  'ATN','BCS','CAO','CKK','CSS','SQC','NCA','GEC','ABX','SRR','WCW','NCR','ACT','MTN','EIA','QTR']);
+KARGO.delete('QTR'); // Qatar Airways yolcu hattı da kullanır, kargo sayma
+
+function sinif(ac, d) {
+  const call = (ac.flight || '').trim().toUpperCase();
+  const havayolu = (d && d.rota && d.rota.airline && d.rota.airline.name) || '';
+  if ((ac.dbFlags || 0) & 1) return 'Askeri';
+  if (ac.category === 'A7') return 'Helikopter';
+  if (KARGO.has(call.slice(0, 3)) || /cargo|freight|logistic|parcel/i.test(havayolu + ' ' + (ac.ownOp || ''))) return 'Kargo';
+  if (/^[A-Z]{3}\d{1,4}[A-Z]{0,2}$/.test(call)) return 'Yolcu (ticari)';
+  if (!call || call === (ac.r || '').replace(/-/g, '').toUpperCase()) return 'Özel / genel havacılık';
+  return 'Bilinmiyor';
+}
+
+// ---------- Detaylar (adsbdb: rota, tescil, sahip) ----------
+const detayCache = new Map();
+
+function detayYukle(hex, call) {
+  const anahtar = hex + '|' + call;
+  if (detayCache.has(anahtar)) return detayCache.get(anahtar);
+  const p = (async () => {
+    const [u, r] = await Promise.all([
+      getirOps(`https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(hex)}`),
+      call ? getirOps(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(call)}`) : null
+    ]);
+    const sonuc = {
+      ucak: (u && u.response && u.response.aircraft) || null,
+      rota: (r && r.response && r.response.flightroute) || null
+    };
+    if (!u && !r) detayCache.delete(anahtar);   // geçici hata olabilir, tekrar denensin
+    return sonuc;
+  })();
+  detayCache.set(anahtar, p);
+  return p;
+}
+
+function sec(hex) {
+  const eski = secili;
+  secili = hex;
+  secDetay = null;
+  if (eski && markers.has(eski) && markers.get(eski).getElement())
+    markers.get(eski).getElement().classList.remove('sel');
+  if (markers.has(hex) && markers.get(hex).getElement())
+    markers.get(hex).getElement().classList.add('sel');
+  $('panel').style.display = 'block';
+  panelCiz();
+
+  const ac = veri.get(hex);
+  const call = ((ac && ac.flight) || '').trim();
+  detayYukle(hex, call).then(d => {
+    if (secili !== hex) return;
+    secDetay = d;
+    panelCiz();
+  });
+}
+
+function kapat() {
+  if (secili && markers.has(secili) && markers.get(secili).getElement())
+    markers.get(secili).getElement().classList.remove('sel');
+  secili = null;
+  secDetay = null;
+  $('panel').style.display = 'none';
+  if (izCizgi) { map.removeLayer(izCizgi); izCizgi = null; }
+}
+
+function hucre(etiket, deger) {
+  return `<div class="cell"><small>${esc(etiket)}</small><b>${esc(deger || '-')}</b></div>`;
+}
+
+function panelCiz() {
+  const ac = veri.get(secili);
+  if (!ac) return;
+  const d = secDetay;
+  const u = d && d.ucak, r = d && d.rota;
+  const call = (ac.flight || '').trim();
+
+  $('pCall').textContent = call || ac.r || (ac.hex || '').toUpperCase();
+  const havayolu = (r && r.airline && r.airline.name) || ac.ownOp || (u && u.registered_owner) || '';
+  $('pSub').textContent = [havayolu, sinif(ac, d) + ' (tahmini)'].filter(Boolean).join(' • ');
+
+  // Rota
+  const rt = $('pRoute');
+  if (!d) {
+    rt.innerHTML = '<div class="yok">Rota bilgisi yükleniyor...</div>';
+  } else if (r && r.origin && r.destination) {
+    const ap = (a) => `<div class="ap"><b>${esc(a.iata_code || a.icao_code)}</b><small>${esc(a.municipality || a.name)}</small></div>`;
+    rt.innerHTML = ap(r.origin) + '<div class="arr">✈</div>' + ap(r.destination);
+  } else {
+    rt.innerHTML = '<div class="yok">Bu uçuş için rota bilgisi bulunamadı</div>';
+  }
+
+  // Birimler: metre, km/sa, m/s
+  const alt = ac.alt_baro;
+  const vs = ac.baro_rate != null ? ac.baro_rate : ac.geom_rate;
+  const tip = ac.desc || [u && u.manufacturer, u && u.type].filter(Boolean).join(' ');
+
+  $('pGrid').innerHTML = [
+    hucre('Uçak tipi', tip + (ac.t ? ` (${ac.t})` : '')),
+    hucre('Tescil', ac.r || (u && u.registration)),
+    hucre('İşleten / sahip', ac.ownOp || (u && u.registered_owner)),
+    hucre('Kayıtlı ülke', u && u.registered_owner_country_name),
+    hucre('Yükseklik', typeof alt === 'number' ? `${sayi(alt * 0.3048)} m` : ''),
+    hucre('Hız', typeof ac.gs === 'number' ? `${sayi(ac.gs * 1.852)} km/sa` : ''),
+    hucre('Dikey hız', typeof vs === 'number' ? `${vs > 0 ? '+' : ''}${(vs * 0.00508).toFixed(1)} m/sn` : ''),
+    hucre('Yön', typeof ac.track === 'number' ? `${Math.round(ac.track)}°` : ''),
+    hucre('Squawk', ac.squawk),
+    hucre('ICAO kodu', (ac.hex || '').toUpperCase())
+  ].join('');
+
+  // Rota çizgisi sadece seçili uçak için
+  const iz = izler.get(secili) || [];
+  if (izCizgi) { map.removeLayer(izCizgi); izCizgi = null; }
+  if (iz.length > 1) izCizgi = L.polyline(iz, { color: '#FFD600', weight: 2, opacity: .8, dashArray: '4 4' }).addTo(map);
+}
+
+$('pClose').onclick = kapat;
+map.on('click', kapat);
+
+// ---------- Arama ----------
+$('q').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  const q = e.target.value.trim().toUpperCase().replace(/\s+/g, '');
+  if (!q) return;
+  for (const [hex, ac] of veri) {
+    const alanlar = [(ac.flight || '').trim(), ac.r || '', hex].map(s => s.toUpperCase());
+    if (alanlar.some(a => a.includes(q))) {
+      map.flyTo([ac.lat, ac.lon], Math.max(map.getZoom(), 9));
+      sec(hex);
+      e.target.blur();
+      return;
+    }
+  }
+  $('status').className = 'warn';
+  $('status').textContent = 'Görünür alanda bulunamadı';
+});
+
+// ---------- Konum (sadece butona basınca) ----------
+$('loc').onclick = () => {
+  if (!('geolocation' in navigator)) return;
+  navigator.geolocation.getCurrentPosition(
+    (p) => map.setView([p.coords.latitude, p.coords.longitude], 8),
+    () => { $('status').className = 'warn'; $('status').textContent = 'Konum alınamadı'; },
+    { timeout: 10000 }
+  );
+};
+
+yenile(true);
+</script>
+</body>
+</html>
